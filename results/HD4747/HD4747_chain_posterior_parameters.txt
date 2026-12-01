@@ -1,0 +1,16 @@
+# Posterior summary from all retained samples
+# Burn-in discarded: first 5000 saved steps per walker
+# Retained every 1th saved post-burn-in step; samples: 500000
+# Intervals use q16, q50, q84 from Orvara's quantile convention.
+# parameter unit median minus_1sigma plus_1sigma q16 q84
+m1                           Msun     0.8263250979 0.03936090506 0.03934436444 0.7869641928 0.8656694623
+m2                           Msun     0.06498826646 0.001658415753 0.001711067716 0.06332985071 0.06669933418
+period_years                 yr       36.64760144 0.6255436324 1.017315696 36.02205781 37.66491713
+inclination                  deg      52.55321742 1.066314772 1.143847101 51.48690265 53.69706452
+sqrt_e_sin_omega             -        -0.8592377143 0.001555206621 0.001183631251 -0.8607929209 -0.8580540831
+sqrt_e_cos_omega             -        -0.02023820241 0.008144833323 0.008408239948 -0.02838303573 -0.01182996246
+longitude_of_node            deg      274.8944358 1.259426521 1.624549996 273.6350092 276.5189857
+t_peri_offset_years          yr       -17.88577163 0.01459152345 0.01378194998 -17.90036315 -17.87198968
+parallax                     mas      53.56200742 0.5259323145 0.528050568 53.03607511 54.09005799
+rv_jitter_0                  m/s      5.13195621 0.8139368164 1.046154623 4.318019394 6.178110833
+rv_jitter_1                  m/s      3.960034264 0.5195857535 0.6363526644 3.440448511 4.596386929

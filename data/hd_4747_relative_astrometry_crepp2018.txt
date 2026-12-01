@@ -1,0 +1,9 @@
+# HD 4747 B resolved astrometry, transcribed from Crepp et al. (2018), Table 4.
+# The table's JDs were converted to decimal Julian years.  The source paper does
+# not report separation--position-angle correlations, so they are set to 0.0.
+# decimal_year sep_arcsec sep_error_arcsec PA_deg PA_error_deg sep_PA_corr companion_index
+2014.77890411 0.6065 0.0070 180.04 0.62 0.0 0
+2015.02246575 0.6066 0.0064 180.52 0.58 0.0 0
+2015.72986301 0.6040 0.0070 184.90 0.90 0.0 0
+2015.97835616 0.5850 0.0140 185.20 0.30 0.0 0
+2015.98082192 0.5830 0.0140 184.40 0.30 0.0 0

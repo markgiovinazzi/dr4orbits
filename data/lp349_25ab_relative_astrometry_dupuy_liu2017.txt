@@ -1,0 +1,18 @@
+# LP 349-25AB resolved relative astrometry from Dupuy & Liu (2017), Tables 2 and 3.
+# Columns: decimal_year separation_arcsec separation_error_arcsec PA_deg PA_error_deg sep_PA_correlation companion_index
+# Table-2 NIRC2 MJD(UTC) values were converted to decimal Julian years, exactly
+# matching the project's decimal-year-to-JD convention. Table-3 dates lack times;
+# they are represented at 00:00 UTC, which is negligible compared with their published errors.
+# Separation--PA correlations were not published, so they are explicitly set to zero.
+2004.50239562 0.12500 0.01000 12.70 2.00 0.0 0
+2004.73511294 0.10700 0.01000 7.10 0.50 0.0 0
+2008.04038330 0.13725 0.00024 208.07 0.06 0.0 0
+2008.49568789 0.11488 0.00025 194.94 0.12 0.0 0
+2008.49571526 0.11467 0.00023 195.13 0.08 0.0 0
+2008.49571526 0.11450 0.00060 195.20 0.17 0.0 0
+2008.63548255 0.10571 0.00010 189.90 0.05 0.0 0
+2008.69015743 0.10217 0.00014 187.62 0.09 0.0 0
+2009.74143737 0.07120 0.00030 98.40 0.60 0.0 0
+2009.95446954 0.08360 0.00040 81.40 0.30 0.0 0
+2010.38773443 0.11276 0.00018 59.93 0.09 0.0 0
+2012.03490760 0.13140 0.00070 19.52 0.12 0.0 0
