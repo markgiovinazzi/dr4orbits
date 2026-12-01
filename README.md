@@ -6,6 +6,8 @@ along-scan (AL) astrometry, radial velocities, resolved relative astrometry,
 and unresolved absolute RA/Dec astrometry. Sampling uses `emcee`; chains and
 metadata are written to FITS. The modeling is Keplerian, not an N-body integrator.
 
+To use this code, clone a copy to your desired directory.
+
 ## First run
 
 Run commands from the repository root so that the relative paths in the
