@@ -116,14 +116,17 @@ def parameter_metadata(ninst, fit_gaia_al, fit_absolute_astrometry,
     for index in range(n_companions):
 
         suffix = "" if n_companions == 1 else f"_{{{index + 1}}}"
+        mass_subscript = "2" if n_companions == 1 else f"2,{index + 1}"
+        peri_label = (r"T_\mathrm{peri}" if n_companions == 1
+                      else rf"T_{{\mathrm{{peri}},{index + 1}}}")
         entries += [
-            (f"m2_{index}", rf"$M_2{suffix}$ [$M_\odot$]", "Msun", 1.0),
+            (f"m2_{index}", rf"$M_{{{mass_subscript}}}$ [$M_\odot$]", "Msun", 1.0),
             (f"period_{index}", rf"$P{suffix}$ [yr]", "yr", 1.0),
             (f"incl_{index}", rf"$i{suffix}$ [deg]", "deg", 180.0 / np.pi),
             (f"sqrt_e_sin_omega_{index}", rf"$\sqrt{{e{suffix}}}\sin\omega{suffix}$", "", 1.0),
             (f"sqrt_e_cos_omega_{index}", rf"$\sqrt{{e{suffix}}}\cos\omega{suffix}$", "", 1.0),
             (f"Omega_{index}", rf"$\Omega{suffix}$ [deg]", "deg", 180.0 / np.pi),
-            (f"t_peri_offset_{index}", rf"$T_\mathrm{{peri}}{suffix}-T_\mathrm{{ref}}$ [yr]", "yr", 1.0),
+            (f"t_peri_offset_{index}", rf"${peri_label}-T_\mathrm{{ref}}$ [yr]", "yr", 1.0),
         ]
     entries += [("parallax", r"$\varpi$ [mas]", "mas", 1.0)]
     if fit_gaia_al or fit_absolute_astrometry:
