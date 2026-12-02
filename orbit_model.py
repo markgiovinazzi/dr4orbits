@@ -405,6 +405,83 @@ def gaia_epoch_preflight(astrometry, reference_epoch_jd = 2457936.875,
     }
 
 
+def gaia_input_warnings(astrometry):
+    """Return short, non-fatal warnings about a loaded Gaia AL data set."""
+
+    warnings = []
+    n_ccd = len(astrometry["time_jd"])
+    if n_ccd == 0:
+
+        raise ValueError("No usable Gaia AL CCD measurements remain after input filtering")
+    transit_id = astrometry.get("transit_id")
+    n_transits = len(np.unique(transit_id)) if transit_id is not None else n_ccd
+    if n_transits < 5:
+
+        warnings.append(f"only {n_transits} Gaia transit(s) were retained")
+    n_finite = astrometry.get("n_ccd_finite")
+    n_retained = astrometry.get("n_ccd_retained", n_ccd)
+    if n_finite and n_retained / n_finite < 0.5:
+
+        warnings.append(
+            f"only {n_retained}/{n_finite} finite Gaia CCD measurements were retained after filtering")
+    errors = astrometry["al_err_mas"]
+    error_ratio = np.nanmax(errors) / np.nanmin(errors)
+    if error_ratio > 100.0:
+
+        warnings.append(
+            f"Gaia AL formal uncertainties span a factor of {error_ratio:.0f}")
+    source_excess = astrometry.get("source_excess_noise_mas", np.nan)
+    if np.isfinite(source_excess) and source_excess > 3.0 * np.median(errors):
+
+        warnings.append(
+            "Gaia source excess noise is large relative to the median formal AL uncertainty")
+    return warnings
+
+
+def gaia_residual_diagnostics(astrometry, residual_mas, jitter_mas):
+    """Summarise best-fit Gaia AL residuals without changing the likelihood."""
+
+    residual_mas = np.asarray(residual_mas, dtype = float)
+    formal_error = np.asarray(astrometry["al_err_mas"], dtype = float)
+    effective_error = np.hypot(formal_error, jitter_mas)
+    normalized = residual_mas / effective_error
+    abs_normalized = np.abs(normalized)
+    transit_id = np.asarray(astrometry.get("transit_id", np.arange(len(residual_mas))))
+    transit_rms = np.array([
+        np.sqrt(np.mean(normalized[transit_id == transit]**2))
+        for transit in np.unique(transit_id)
+    ])
+    diagnostics = {
+        "n_ccd": len(residual_mas),
+        "n_transits": len(transit_rms),
+        "median_formal_error_mas": float(np.median(formal_error)),
+        "gaia_jitter_mas": float(jitter_mas),
+        "jitter_to_median_formal_error": float(jitter_mas / np.median(formal_error)),
+        "rms_residual_mas": float(np.sqrt(np.mean(residual_mas**2))),
+        "rms_normalized_residual": float(np.sqrt(np.mean(normalized**2))),
+        "median_abs_normalized_residual": float(np.median(abs_normalized)),
+        "fraction_abs_normalized_gt_3": float(np.mean(abs_normalized > 3.0)),
+        "fraction_abs_normalized_gt_5": float(np.mean(abs_normalized > 5.0)),
+        "median_transit_rms": float(np.median(transit_rms)),
+        "max_transit_rms": float(np.max(transit_rms)),
+    }
+    warnings = []
+    if diagnostics["jitter_to_median_formal_error"] >= 1.0:
+
+        warnings.append(
+            "fitted Gaia jitter is at least the median formal AL uncertainty; "
+            "the Gaussian jitter term may be absorbing additional scatter")
+    if diagnostics["fraction_abs_normalized_gt_5"] > 0.01:
+
+        warnings.append(
+            "more than 1% of Gaia AL residuals are farther than 5 effective sigma from the model")
+    if diagnostics["max_transit_rms"] > 3.0:
+
+        warnings.append(
+            "at least one Gaia transit has a normalized CCD residual RMS above 3")
+    return diagnostics, warnings
+
+
 def load_flat_al_table(path):
     """Load a flattened along-scan astrometry table.
 

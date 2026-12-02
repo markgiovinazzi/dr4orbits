@@ -7,6 +7,7 @@ from orbit_model import (DAYS_PER_YEAR, absolute_astrometry_model, astrometric_o
                          astrometric_jitter_bounds, astrometric_orbit_uses_free_scale,
                          config_value_or_none,
                          companion_start, core_parameter_count,
+                         gaia_input_warnings, gaia_residual_diagnostics,
                          load_absolute_astrometry, load_epoch_astrometry,
                          load_relative_astrometry, load_rv_file, log_probability,
                          read_ini, rv_loglike, theta_names, unpack_theta)
@@ -418,6 +419,31 @@ def next_output_paths(config_path):
         index += 1
 
 
+def write_gaia_diagnostics(chain_path, diagnostics, input_warnings, residual_warnings):
+    """Write a compact Gaia AL data and residual summary beside a chain file."""
+
+    path = chain_path.with_name(f"{chain_path.stem}_gaia_diagnostics.txt")
+    with path.open("w") as handle:
+
+        handle.write("# Gaia AL input and best-fit residual diagnostics\n")
+        for name, value in diagnostics.items():
+
+            handle.write(f"{name} = {value}\n")
+        if input_warnings:
+
+            handle.write("\n# Input warnings\n")
+            for warning in input_warnings:
+
+                handle.write(f"- {warning}\n")
+        if residual_warnings:
+
+            handle.write("\n# Residual warnings\n")
+            for warning in residual_warnings:
+
+                handle.write(f"- {warning}\n")
+    print(f"Wrote {path}")
+
+
 def main():
 
     parser = argparse.ArgumentParser()
@@ -434,6 +460,10 @@ def main():
         raise ValueError("n_companions must be at least one")
 
     astrometry = load_epoch_astrometry(config)
+    input_warnings = gaia_input_warnings(astrometry) if astrometry is not None else []
+    for warning in input_warnings:
+
+        print(f"Gaia input warning: {warning}")
     rv_path = config_value_or_none(config["files"], "rv_file")
     rv = (load_rv_file(rv_path) if rv_path else
           dict(time_jd = np.empty(0), rv_mps = np.empty(0), rv_err_mps = np.empty(0),
@@ -535,6 +565,36 @@ def main():
                fit_gaia_free_scale, fit_absolute_free_scale, raw_nsteps = nsteps,
                storage_thin = storage_thin, n_companions = n_companions)
     shutil.copy2(config_path, config_snapshot)
+    if fit_gaia_al:
+
+        best_step, best_walker = np.unravel_index(np.nanargmax(log_prob), log_prob.shape)
+        best = chain[best_step, best_walker]
+        best_parameters = unpack_theta(
+            best, rv["ninst"], fit_gaia_al, fit_absolute_astrometry,
+            fit_gaia_free_scale, fit_absolute_free_scale, n_companions)
+        tref = config["system"].getfloat("reference_epoch_jd")
+        t_peri = np.array([
+            tref + companion["t_peri_offset_years"] * DAYS_PER_YEAR
+            for companion in best_parameters["companions"]
+        ])
+        dra, ddec = astrometric_orbit(
+            astrometry["time_jd"], best_parameters, t_peri, config["gaia"],
+            scale_parameter = "gaia_photocenter_scale")
+        dt = (astrometry["time_jd"] - tref) / DAYS_PER_YEAR
+        model_al = (
+            (best_parameters["dra_ref"] + best_parameters["pmra"] * dt + dra)
+            * np.sin(astrometry["scan_rad"])
+            + (best_parameters["ddec_ref"] + best_parameters["pmdec"] * dt + ddec)
+            * np.cos(astrometry["scan_rad"])
+            + best_parameters["parallax"] * astrometry["parallax_factor_al"]
+        )
+        diagnostics, residual_warnings = gaia_residual_diagnostics(
+            astrometry, astrometry["al_mas"] - model_al,
+            best_parameters["gaia_astrometric_jitter"])
+        for warning in residual_warnings:
+
+            print(f"Gaia residual warning: {warning}")
+        write_gaia_diagnostics(output, diagnostics, input_warnings, residual_warnings)
     print(f"Wrote {output} ({len(chain)} stored draws per walker from {nsteps} raw steps)")
     if storage_thin == 1:
 

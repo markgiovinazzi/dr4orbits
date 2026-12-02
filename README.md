@@ -6,8 +6,6 @@ along-scan (AL) astrometry, radial velocities, resolved relative astrometry,
 and unresolved absolute RA/Dec astrometry. Sampling uses `emcee`; chains and
 metadata are written to FITS. The modeling is Keplerian, not an N-body integrator.
 
-To use this code, clone a copy to your desired directory.
-
 ## First run
 
 Run commands from the repository root so that the relative paths in the
@@ -43,6 +41,7 @@ model.
 | Configuration | Data used | What it checks |
 | --- | --- | --- |
 | `configs/BH3.ini` | Gaia AL + Gaia RVS | dark-companion astrometry and RVs |
+| `configs/14Her.ini` | RV only | two additive Keplerians for 14 Her b and c |
 | `configs/HD4747.ini` | RV + resolved relative astrometry | no-Gaia-AL workflow |
 | `configs/LP34925.ini` | resolved relative + unresolved absolute astrometry | flux-weighted photocenter motion |
 
@@ -82,7 +81,10 @@ appropriate bandpass light fraction. No RV series or Gaia epoch file is used.
 
 Each run creates `results/<config_stem>/`. The runner never overwrites a
 chain: it creates `<config_stem>_chains_000.fits`, then `_001.fits`, and so
-on, alongside an exact copy of the configuration used for that run.
+on, alongside an exact copy of the configuration used for that run. Gaia AL
+runs also write a small `..._gaia_diagnostics.txt` file with input warnings,
+best-fit normalized residual statistics, and any simple jitter or outlier
+warnings.
 
 ## Configurations
 
