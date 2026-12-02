@@ -6,8 +6,6 @@ along-scan (AL) astrometry, radial velocities, resolved relative astrometry,
 and unresolved absolute RA/Dec astrometry. Sampling uses `emcee`; chains and
 metadata are written to FITS. The modeling is Keplerian, not an N-body integrator.
 
-To use this code, clone a copy to your desired directory.
-
 ## First run
 
 Run commands from the repository root so that the relative paths in the
@@ -154,25 +152,38 @@ proper motion, parallax, and orbit, while retaining separate jitter terms.
 
 ### Gaia epoch astrometry
 
-Set `epoch_astrometry_format = dr4_votable` for a native DR4 VOTable. The
-loader checks its required columns, units, and TCB `TIMESYS`, then uses only
-the CCD rows marked as used by AGIS. Before fitting a newly obtained VOTable,
-run:
+Set `[gaia] source_id` to a Gaia DR4 source ID. The code looks for the native
+VOTable at:
+
+```text
+epoch_astrometry/EPOCH_ASTROMETRY_Gaia_DR4_<source_id>.xml
+```
+
+If it is not already there, the runner downloads the DataLink product through
+`astroquery`, unpacks it, and removes the temporary download. Install
+`astroquery` once with:
 
 ```bash
-python3 preflight_gaia_epoch_astrometry.py path/to/epoch_astrometry.xml SOURCE_ID
+python3 -m pip install astroquery
+```
+
+You can also populate the cache directly:
+
+```bash
+python3 download_gaia.py SOURCE_ID
+```
+
+The loader checks the native DR4 columns, metadata, units, and TCB `TIMESYS`,
+then uses only the CCD rows marked as used by AGIS. Before fitting a newly
+obtained VOTable, run:
+
+```bash
+python3 preflight_gaia_epoch_astrometry.py \
+  epoch_astrometry/EPOCH_ASTROMETRY_Gaia_DR4_SOURCE_ID.xml SOURCE_ID
 ```
 
 This reports the retained measurements and a simple five-parameter AL fit. It
 is an input check, not an orbital fit.
-
-For a pre-flattened AL table, set `epoch_astrometry_format = flat_al` and use:
-
-```text
-BJD_TCB  AL_mas  AL_uncertainty_mas  parallax_factor_AL  scan_angle_degrees  [outlier_flag]
-```
-
-Rows with an outlier flag of one are excluded.
 
 ## Astrometric target and photocenter choices
 

@@ -1,8 +1,11 @@
 """Orbit-model functions for Gaia AL astrometry and RV fits."""
 from __future__ import annotations
 from pathlib import Path
+from shutil import move
+from tempfile import TemporaryDirectory
 from astropy import units as u
 from astropy.coordinates import get_body_barycentric
+from astropy.io.votable import parse as parse_votable
 from astropy.table import Table
 from astropy.time import Time
 import configparser
@@ -12,13 +15,13 @@ import numpy as np
 
 DAYS_PER_YEAR = 365.25  # Julian year, exact by definition
 AU_PER_DAY_MPS = 1.495978707e11 / 86400.0
+EPOCH_ASTROMETRY_DIRECTORY = Path(__file__).resolve().parent / "epoch_astrometry"
 
 
 # Keep the allowed configuration names in one place so typos fail early.
 CONFIG_OPTIONS = {
     "system": {"n_companions", "reference_epoch_jd"},
-    "gaia": {"source_id", "epoch_astrometry_mode", "epoch_astrometry_format",
-             "epoch_astrometry_file", "astrometric_target", "photocenter_model",
+    "gaia": {"source_id", "astrometric_target", "photocenter_model",
              "astrometric_companion_index", "secondary_flux_fraction",
              "free_scale_min", "free_scale_max"},
     "files": {"rv_file", "relative_astrometry_file", "absolute_astrometry_file"},
@@ -44,11 +47,12 @@ REQUIRED_CONFIG_SECTIONS = frozenset(CONFIG_OPTIONS)
 
 # Required columns for the Gaia DR4 epoch-astrometry input.
 DR4_EPOCH_REQUIRED_COLUMNS = (
-    "source_id", "transit_id", "ra0", "dec0", "agis_source_excess_noise",
+    "transit_id", "agis_source_excess_noise",
     "obs_time_tcb", "obs_time_bary_corr", "scan_pos_angle",
     "parallax_factor_al", "parallax_factor_ac", "colour_factor_al",
     "centroid_pos_al", "centroid_pos_error_al", "used_by_agis_al",
 )
+DR4_EPOCH_REQUIRED_METADATA = ("source_id", "ra0", "dec0")
 DR4_EPOCH_UNIT_EXPECTATIONS = {
     "obs_time_tcb": u.ns,
     "obs_time_bary_corr": u.ns,
@@ -108,22 +112,17 @@ def validate_config_values(config):
 
         raise ValueError("[system] n_companions must be at least one")
     gaia = config["gaia"]
-    gaia_mode = gaia.get("epoch_astrometry_mode").strip().lower()
-    if gaia_mode not in ("none", "file"):
+    gaia_source_id = config_value_or_none(gaia, "source_id")
+    if gaia_source_id is not None:
 
-        raise ValueError("[gaia] epoch_astrometry_mode must be file or None")
-    if gaia_mode == "file":
+        try:
 
-        gaia_format = gaia.get("epoch_astrometry_format").strip().lower()
-        if gaia_format not in ("dr4_votable", "flat_al"):
+            if int(gaia_source_id) <= 0:
 
-            raise ValueError("[gaia] epoch_astrometry_format must be dr4_votable or flat_al")
-        if config_value_or_none(gaia, "epoch_astrometry_file") is None:
+                raise ValueError
+        except ValueError as exc:
 
-            raise ValueError("[gaia] epoch_astrometry_file is required when epoch_astrometry_mode = file")
-        if gaia_format == "dr4_votable" and config_value_or_none(gaia, "source_id") is None:
-
-            raise ValueError("[gaia] source_id is required for epoch_astrometry_format = dr4_votable")
+            raise ValueError("[gaia] source_id must be a positive Gaia DR4 source ID or None") from exc
 
     absolute_file = config_value_or_none(config["files"], "absolute_astrometry_file")
     if absolute_file is not None:
@@ -136,7 +135,7 @@ def validate_config_values(config):
         if absolute.get("frame").strip().lower() != "icrs":
 
             raise ValueError("[absolute_astrometry] frame must be ICRS when a file is supplied")
-    for section_name, active in (("gaia", gaia_mode == "file"),
+    for section_name, active in (("gaia", gaia_source_id is not None),
                                  ("absolute_astrometry", absolute_file is not None)):
         if not active:
 
@@ -224,10 +223,27 @@ def _xml_time_origin(path):
     return _xml_timesys(path)[0]
 
 
-def _validate_dr4_votable(table, path, time_scale):
+def _votable_parameters(path):
+    """Read scalar metadata stored as VOTable PARAM elements."""
+
+    document = parse_votable(path)
+    values = {}
+    for resource in document.resources:
+
+        for table in resource.tables:
+
+            for parameter in table.params:
+
+                values[parameter.name] = parameter.value
+    return values
+
+
+def _validate_dr4_votable(table, metadata, path, time_scale):
     """Check the public DR4 raw epoch-astrometry contract before fitting."""
 
     missing = sorted(set(DR4_EPOCH_REQUIRED_COLUMNS) - set(table.colnames))
+    missing += sorted(name for name in DR4_EPOCH_REQUIRED_METADATA
+                      if name not in table.colnames and name not in metadata)
     if missing:
 
         present = ", ".join(table.colnames)
@@ -269,20 +285,34 @@ def load_dr4_votable(path, source_id, agis_only = True):
     """
     path = Path(path)
     raw = Table.read(path, format = "votable")
+    metadata = _votable_parameters(path)
     time_origin, time_scale = _xml_timesys(path)
-    _validate_dr4_votable(raw, path, time_scale)
-    rows = raw[np.asarray(raw["source_id"], dtype = np.int64) == int(source_id)]
-    if len(rows) == 0:
-        ids = ", ".join(str(int(x)) for x in np.unique(raw["source_id"]))
-        raise ValueError(f"source_id {source_id} is not in {path}. Available: {ids}")
+    _validate_dr4_votable(raw, metadata, path, time_scale)
+    if "source_id" in raw.colnames:
+
+        rows = raw[np.asarray(raw["source_id"], dtype = np.int64) == int(source_id)]
+        if len(rows) == 0:
+
+            ids = ", ".join(str(int(x)) for x in np.unique(raw["source_id"]))
+            raise ValueError(f"source_id {source_id} is not in {path}. Available: {ids}")
+    else:
+
+        file_source_id = int(metadata["source_id"])
+        if file_source_id != int(source_id):
+
+            raise ValueError(
+                f"source_id {source_id} is not in {path}. Available: {file_source_id}")
+        rows = raw
 
     out = {
         name: []
         for name in ("time_jd", "al_mas", "al_err_mas", "scan_rad", "parallax_factor_al",
                      "parallax_factor_ac", "colour_factor_al", "used", "transit_id")
     }
-    ra0 = _scalar_or_nan(rows[0]["ra0"])
-    dec0 = _scalar_or_nan(rows[0]["dec0"])
+    ra0 = (_scalar_or_nan(rows[0]["ra0"]) if "ra0" in raw.colnames else
+           _scalar_or_nan(metadata["ra0"]))
+    dec0 = (_scalar_or_nan(rows[0]["dec0"]) if "dec0" in raw.colnames else
+            _scalar_or_nan(metadata["dec0"]))
     source_excess = _scalar_or_nan(rows[0]["agis_source_excess_noise"])
 
     for row in rows:
@@ -522,33 +552,62 @@ def load_flat_al_table(path):
                 input_format = "flat_al")
 
 
-def load_epoch_astrometry(config):
-    """Load the configured Gaia epoch-astrometry input consistently for fitting and plots."""
+def epoch_astrometry_path(source_id):
+    """Return the local native-DR4 cache path for one Gaia source."""
 
-    gaia = config["gaia"]
-    mode = gaia.get("epoch_astrometry_mode").strip().lower()
-    if mode == "none":
+    return EPOCH_ASTROMETRY_DIRECTORY / f"EPOCH_ASTROMETRY_Gaia_DR4_{int(source_id)}.xml"
+
+
+def download_epoch_astrometry(source_id):
+    """Fetch one native DR4 epoch-astrometry VOTable into the local cache."""
+
+    destination = epoch_astrometry_path(source_id)
+    if destination.exists():
+
+        return destination
+    try:
+
+        from astroquery.gaia import Gaia
+    except ImportError as exc:
+
+        raise ImportError(
+            "Gaia epoch astrometry is not cached. Install astroquery with "
+            "'python3 -m pip install astroquery' and try again.") from exc
+    EPOCH_ASTROMETRY_DIRECTORY.mkdir(exist_ok = True)
+    print(f"Downloading Gaia DR4 epoch astrometry for source {source_id}.")
+    with TemporaryDirectory(dir = EPOCH_ASTROMETRY_DIRECTORY) as temporary_directory:
+
+        download_directory = Path(temporary_directory) / "download"
+        archive = download_directory / "epoch_astrometry.zip"
+        Gaia.load_data(
+            ids = [int(source_id)],
+            data_release = "Gaia DR4",
+            data_structure = "DATAMODEL_STANDARD",
+            retrieval_type = "EPOCH_ASTROMETRY",
+            linking_parameter = "SOURCE_ID",
+            format = "votable",
+            output_file = archive,
+        )
+        products = list(download_directory.rglob("*.xml"))
+        if len(products) != 1:
+
+            names = ", ".join(path.name for path in products) or "none"
+            raise RuntimeError(
+                f"Expected one Gaia epoch-astrometry XML product for source {source_id}; found {names}.")
+        move(products[0], destination)
+    print(f"Cached Gaia epoch astrometry at {destination}.")
+    return destination
+
+
+def load_epoch_astrometry(config):
+    """Load cached or newly downloaded native Gaia DR4 epoch astrometry."""
+
+    source_id = config_value_or_none(config["gaia"], "source_id")
+    if source_id is None:
 
         return None
-    if mode != "file":
-
-        raise ValueError("epoch_astrometry_mode must be file or None")
-    kind = gaia.get("epoch_astrometry_format").strip().lower()
-    path = config_value_or_none(gaia, "epoch_astrometry_file")
-    if path is None:
-
-        raise ValueError("[gaia] epoch_astrometry_file is required when epoch_astrometry_mode = file")
-    if kind == "dr4_votable":
-
-        source_id = config_value_or_none(gaia, "source_id")
-        if source_id is None:
-
-            raise ValueError("[gaia] source_id is required for epoch_astrometry_format = dr4_votable")
-        return load_dr4_votable(path, int(source_id), agis_only = True)
-    if kind == "flat_al":
-
-        return load_flat_al_table(path)
-    raise ValueError("epoch_astrometry_format must be dr4_votable or flat_al")
+    path = download_epoch_astrometry(int(source_id))
+    return load_dr4_votable(path, int(source_id), agis_only = True)
 
 
 def load_rv_file(path):
