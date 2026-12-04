@@ -2,12 +2,14 @@
 
 """Run an orbit fit to Gaia AL, RV, and/or relative astrometry."""
 from pathlib import Path
+from multiprocessing import Pool
 from astropy.io import fits
 from orbit_model import (DAYS_PER_YEAR, absolute_astrometry_model, astrometric_orbit,
                          astrometric_jitter_bounds, astrometric_orbit_uses_free_scale,
                          config_value_or_none,
                          companion_start, core_parameter_count,
-                         gaia_input_warnings, gaia_residual_diagnostics,
+                         gaia_epoch_uncertainty_scale, gaia_input_warnings,
+                         gaia_residual_diagnostics,
                          load_absolute_astrometry, load_epoch_astrometry,
                          load_relative_astrometry, load_rv_file, log_probability,
                          read_ini, rv_loglike, theta_names, unpack_theta)
@@ -266,7 +268,9 @@ def initialize_linear_astrometry(p0, config, astrometry, absolute_astrometry, ni
             design = np.column_stack((sin_scan, cos_scan, dt * sin_scan, dt * cos_scan))
             data = (astrometry["al_mas"] - p["parallax"] * astrometry["parallax_factor_al"] -
                     dra_orb * sin_scan - ddec_orb * cos_scan)
-            sigma = np.sqrt(astrometry["al_err_mas"]**2 + p["gaia_astrometric_jitter"]**2)
+            formal_error = (gaia_epoch_uncertainty_scale(config["gaia"])
+                            * astrometry["al_err_mas"])
+            sigma = np.hypot(formal_error, p["gaia_astrometric_jitter"])
             weighted_design_rows.append(design / sigma[:, None])
             weighted_data_rows.append(data / sigma)
         if fit_absolute_astrometry:
@@ -460,7 +464,9 @@ def main():
         raise ValueError("n_companions must be at least one")
 
     astrometry = load_epoch_astrometry(config)
-    input_warnings = gaia_input_warnings(astrometry) if astrometry is not None else []
+    gaia_error_scale = gaia_epoch_uncertainty_scale(config["gaia"])
+    input_warnings = (gaia_input_warnings(astrometry, gaia_error_scale)
+                      if astrometry is not None else [])
     for warning in input_warnings:
 
         print(f"Gaia input warning: {warning}")
@@ -504,6 +510,7 @@ def main():
                            fit_gaia_free_scale, fit_absolute_free_scale)
     nwalkers = args.walkers or config["mcmc"].getint("mcmc_nwalkers")
     nsteps = args.steps or config["mcmc"].getint("mcmc_nsteps")
+    nprocesses = config["mcmc"].getint("mcmc_processes")
     # Save every ``mcmc_thin`` raw steps.
     storage_thin = config["mcmc"].getint("mcmc_thin")
     if nwalkers < 2 * len(theta0):
@@ -512,6 +519,12 @@ def main():
     if storage_thin < 1:
 
         raise ValueError("mcmc_thin must be at least one")
+    if nprocesses < 1:
+
+        raise ValueError("mcmc_processes must be at least one")
+    if nprocesses > nwalkers:
+
+        raise ValueError("mcmc_processes must not exceed the number of walkers")
     rng = np.random.default_rng(args.seed)
     p0 = start_walkers(theta0, config, nwalkers, rng, fit_gaia_al, fit_absolute_astrometry,
                        n_companions, fit_gaia_free_scale, fit_absolute_free_scale)
@@ -531,33 +544,56 @@ def main():
             f"{bad} initial walker(s) have non-finite posterior probability; "
             "adjust [initialization] medians or widths before sampling")
     blob_dtype = [(f"rv_zp_{inst}", float) for inst in range(rv["ninst"])] or None
-    sampler = emcee.EnsembleSampler(nwalkers,
-                                    len(theta0),
-                                    log_probability,
-                                    args = (config, astrometry, rv, relative_astrometry,
-                                            absolute_astrometry),
-                                    blobs_dtype = blob_dtype)
-    if storage_thin == 1:
+    pool = Pool(processes = nprocesses) if nprocesses > 1 else None
+    if nprocesses > 1:
 
-        sampler.run_mcmc(p0, nsteps, progress = True)
-        chain = sampler.get_chain()
-        log_prob = sampler.get_log_prob()
-        blobs = sampler.get_blobs() if rv["ninst"] else None
+        print(f"Sampling with {nprocesses} worker processes.")
+    try:
+
+        sampler = emcee.EnsembleSampler(nwalkers,
+                                        len(theta0),
+                                        log_probability,
+                                        args = (config, astrometry, rv, relative_astrometry,
+                                                absolute_astrometry),
+                                        blobs_dtype = blob_dtype,
+                                        pool = pool)
+        if storage_thin == 1:
+
+            sampler.run_mcmc(p0, nsteps, progress = True)
+            chain = sampler.get_chain()
+            log_prob = sampler.get_log_prob()
+            blobs = sampler.get_blobs() if rv["ninst"] else None
+        else:
+            # Keep only the requested storage cadence for long runs.
+            stored_chain, stored_log_prob, stored_blobs = [], [], []
+            for step, state in enumerate(
+                    sampler.sample(p0, iterations = nsteps, progress = True, store = False), start = 1):
+                if (step - 1) % storage_thin == 0:
+
+                    stored_chain.append(state.coords.copy())
+                    stored_log_prob.append(state.log_prob.copy())
+                    if rv["ninst"]:
+
+                        stored_blobs.append(state.blobs.copy())
+            chain = np.asarray(stored_chain)
+            log_prob = np.asarray(stored_log_prob)
+            blobs = np.asarray(stored_blobs) if rv["ninst"] else None
+    except BaseException:
+
+        if pool is not None:
+
+            pool.terminate()
+        raise
     else:
-        # Keep only the requested storage cadence for long runs.
-        stored_chain, stored_log_prob, stored_blobs = [], [], []
-        for step, state in enumerate(
-                sampler.sample(p0, iterations = nsteps, progress = True, store = False), start = 1):
-            if (step - 1) % storage_thin == 0:
 
-                stored_chain.append(state.coords.copy())
-                stored_log_prob.append(state.log_prob.copy())
-                if rv["ninst"]:
+        if pool is not None:
 
-                    stored_blobs.append(state.blobs.copy())
-        chain = np.asarray(stored_chain)
-        log_prob = np.asarray(stored_log_prob)
-        blobs = np.asarray(stored_blobs) if rv["ninst"] else None
+            pool.close()
+    finally:
+
+        if pool is not None:
+
+            pool.join()
 
     output, config_snapshot = next_output_paths(config_path)
     write_fits(output, chain, log_prob, blobs,
@@ -590,7 +626,7 @@ def main():
         )
         diagnostics, residual_warnings = gaia_residual_diagnostics(
             astrometry, astrometry["al_mas"] - model_al,
-            best_parameters["gaia_astrometric_jitter"])
+            best_parameters["gaia_astrometric_jitter"], gaia_error_scale)
         for warning in residual_warnings:
 
             print(f"Gaia residual warning: {warning}")

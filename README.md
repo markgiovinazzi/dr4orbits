@@ -100,13 +100,19 @@ The main pieces are:
 - `[files]`: RV, relative-astrometry, and absolute-astrometry paths.
 - `[absolute_astrometry]`: the absolute-astrometry layout and photocenter
   treatment.
-- `[mcmc]`: ensemble size, raw steps, burn-in, and storage cadence.
+- `[mcmc]`: ensemble size, raw steps, burn-in, storage cadence, and optional
+  worker-process count.
 - `[priors]`: mass, parallax, and shared astrometric-jitter support.
 - `[initialization]`: the sampler's `median, sigma` walker-ball starts.
 
 `mcmc_thin` controls storage only: a value of 50 stores every 50th raw MCMC
 step. `mcmc_burnin` is counted in those stored draws. There is no separate
 analysis-thinning setting.
+
+`mcmc_processes = 1` is the default serial mode and is appropriate for a
+local run. Set it above one only when the job has matching CPU resources, for
+example `mcmc_processes = 16` with `#SBATCH --cpus-per-task=16`. This uses
+separate CPU processes to evaluate walkers; it does not use a GPU.
 
 For `n_companions > 1`, the seven companion fields in `[initialization]`
 (`m2` through `t_peri_offset_years`) are semicolon-separated `median, sigma`
@@ -128,6 +134,28 @@ BJD_TCB  RV_m_per_s  RV_uncertainty_m_per_s  instrument_ID
 
 Instrument IDs are sequential integers beginning at zero. Each instrument has
 its own sampled jitter and an analytically marginalized velocity zero point.
+
+#### Gaia DR4 epoch RVs
+
+Gaia DR4 epoch RVs can be downloaded as a separate four-column file with:
+
+```bash
+python3 -m pip install astroquery
+python3 download_gaia_rvs.py SOURCE_ID
+```
+
+This writes `data/gaia_rvs_SOURCE_ID.txt`. It contains valid, single-lined
+Gaia RVS measurements in BJD(TCB) and m/s, with instrument ID 0 reserved for
+Gaia. It also writes a simple error-bar time-series plot alongside the RV file.
+The script does not change a configuration or append to another RV file.
+If you combine it with an existing file, change Gaia's final column to the
+next unused integer so it receives its own zero point and jitter term.
+
+For plots only, supply any number of source IDs with `--no-rv-file`:
+
+```bash
+python3 download_gaia_rvs.py SOURCE_ID_1 SOURCE_ID_2 --no-rv-file
+```
 
 ### Resolved relative astrometry
 
@@ -185,6 +213,11 @@ python3 preflight_gaia_epoch_astrometry.py \
 This reports the retained measurements and a simple five-parameter AL fit. It
 is an input check, not an orbital fit.
 
+`epoch_uncertainty_scale = 1.0` in `[gaia]` preserves the published Gaia AL
+formal uncertainties. A positive value such as `2.0` multiplies every formal
+AL uncertainty before the fitted Gaia jitter is added in quadrature. It does
+not alter the downloaded VOTable or any non-Gaia likelihood.
+
 ## Astrometric target and photocenter choices
 
 For either Gaia AL or absolute astrometry, choose one of:
@@ -224,8 +257,9 @@ strong N-body interactions and resonances.
 ## Outputs
 
 `plotter.py` writes data/model and residual plots where applicable, traces,
-log-probability diagnostics, grouped corner plots, and a posterior summary
-table. The sky display reconstructs an unmeasured across-scan coordinate from
+log-probability diagnostics, grouped corner plots, a Gaia-AL and/or RV
+residual Lomb-Scargle periodogram, and a posterior summary table. The sky
+display reconstructs an unmeasured across-scan coordinate from
 the best model for visualization; its points are not independent two-
 dimensional position measurements.
 

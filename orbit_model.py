@@ -1,8 +1,11 @@
 """Orbit-model functions for Gaia AL astrometry and RV fits."""
 from __future__ import annotations
+from inspect import signature
+from os import chdir, getcwd
 from pathlib import Path
 from shutil import move
 from tempfile import TemporaryDirectory
+from zipfile import ZipFile
 from astropy import units as u
 from astropy.coordinates import get_body_barycentric
 from astropy.io.votable import parse as parse_votable
@@ -23,7 +26,7 @@ CONFIG_OPTIONS = {
     "system": {"n_companions", "reference_epoch_jd"},
     "gaia": {"source_id", "astrometric_target", "photocenter_model",
              "astrometric_companion_index", "secondary_flux_fraction",
-             "free_scale_min", "free_scale_max"},
+             "free_scale_min", "free_scale_max", "epoch_uncertainty_scale"},
     "files": {"rv_file", "relative_astrometry_file", "absolute_astrometry_file"},
     "absolute_astrometry": {"format", "frame", "astrometric_target",
                              "photocenter_model", "secondary_flux_fraction",
@@ -40,7 +43,8 @@ CONFIG_OPTIONS = {
                        "gaia_astrometric_jitter_mas", "absolute_astrometric_jitter_mas",
                        "gaia_photocenter_scale", "absolute_photocenter_scale",
                        "rv_jitter_mps"},
-    "mcmc": {"mcmc_nwalkers", "mcmc_nsteps", "mcmc_burnin", "mcmc_thin"},
+    "mcmc": {"mcmc_nwalkers", "mcmc_nsteps", "mcmc_burnin", "mcmc_thin",
+             "mcmc_processes"},
 }
 REQUIRED_CONFIG_SECTIONS = frozenset(CONFIG_OPTIONS)
 
@@ -112,6 +116,7 @@ def validate_config_values(config):
 
         raise ValueError("[system] n_companions must be at least one")
     gaia = config["gaia"]
+    gaia_epoch_uncertainty_scale(gaia)
     gaia_source_id = config_value_or_none(gaia, "source_id")
     if gaia_source_id is not None:
 
@@ -198,6 +203,16 @@ def config_float_or_none(section, option):
 
     value = config_value_or_none(section, option)
     return None if value is None else float(value)
+
+
+def gaia_epoch_uncertainty_scale(gaia_config):
+    """Return the positive multiplicative scale for Gaia AL formal errors."""
+
+    scale = gaia_config.getfloat("epoch_uncertainty_scale")
+    if not np.isfinite(scale) or scale <= 0.0:
+
+        raise ValueError("[gaia] epoch_uncertainty_scale must be a positive finite number")
+    return scale
 
 
 def _xml_timesys(path):
@@ -435,7 +450,7 @@ def gaia_epoch_preflight(astrometry, reference_epoch_jd = 2457936.875,
     }
 
 
-def gaia_input_warnings(astrometry):
+def gaia_input_warnings(astrometry, uncertainty_scale = 1.0):
     """Return short, non-fatal warnings about a loaded Gaia AL data set."""
 
     warnings = []
@@ -454,7 +469,7 @@ def gaia_input_warnings(astrometry):
 
         warnings.append(
             f"only {n_retained}/{n_finite} finite Gaia CCD measurements were retained after filtering")
-    errors = astrometry["al_err_mas"]
+    errors = uncertainty_scale * astrometry["al_err_mas"]
     error_ratio = np.nanmax(errors) / np.nanmin(errors)
     if error_ratio > 100.0:
 
@@ -468,12 +483,14 @@ def gaia_input_warnings(astrometry):
     return warnings
 
 
-def gaia_residual_diagnostics(astrometry, residual_mas, jitter_mas):
+def gaia_residual_diagnostics(astrometry, residual_mas, jitter_mas,
+                              uncertainty_scale = 1.0):
     """Summarise best-fit Gaia AL residuals without changing the likelihood."""
 
     residual_mas = np.asarray(residual_mas, dtype = float)
     formal_error = np.asarray(astrometry["al_err_mas"], dtype = float)
-    effective_error = np.hypot(formal_error, jitter_mas)
+    scaled_formal_error = uncertainty_scale * formal_error
+    effective_error = np.hypot(scaled_formal_error, jitter_mas)
     normalized = residual_mas / effective_error
     abs_normalized = np.abs(normalized)
     transit_id = np.asarray(astrometry.get("transit_id", np.arange(len(residual_mas))))
@@ -485,8 +502,11 @@ def gaia_residual_diagnostics(astrometry, residual_mas, jitter_mas):
         "n_ccd": len(residual_mas),
         "n_transits": len(transit_rms),
         "median_formal_error_mas": float(np.median(formal_error)),
+        "epoch_uncertainty_scale": float(uncertainty_scale),
+        "median_scaled_formal_error_mas": float(np.median(scaled_formal_error)),
         "gaia_jitter_mas": float(jitter_mas),
-        "jitter_to_median_formal_error": float(jitter_mas / np.median(formal_error)),
+        "jitter_to_median_scaled_formal_error": float(
+            jitter_mas / np.median(scaled_formal_error)),
         "rms_residual_mas": float(np.sqrt(np.mean(residual_mas**2))),
         "rms_normalized_residual": float(np.sqrt(np.mean(normalized**2))),
         "median_abs_normalized_residual": float(np.median(abs_normalized)),
@@ -496,7 +516,7 @@ def gaia_residual_diagnostics(astrometry, residual_mas, jitter_mas):
         "max_transit_rms": float(np.max(transit_rms)),
     }
     warnings = []
-    if diagnostics["jitter_to_median_formal_error"] >= 1.0:
+    if diagnostics["jitter_to_median_scaled_formal_error"] >= 1.0:
 
         warnings.append(
             "fitted Gaia jitter is at least the median formal AL uncertainty; "
@@ -577,23 +597,42 @@ def download_epoch_astrometry(source_id):
     print(f"Downloading Gaia DR4 epoch astrometry for source {source_id}.")
     with TemporaryDirectory(dir = EPOCH_ASTROMETRY_DIRECTORY) as temporary_directory:
 
-        download_directory = Path(temporary_directory) / "download"
-        archive = download_directory / "epoch_astrometry.zip"
-        Gaia.load_data(
+        download_directory = Path(temporary_directory)
+        request = dict(
             ids = [int(source_id)],
             data_release = "Gaia DR4",
             data_structure = "DATAMODEL_STANDARD",
             retrieval_type = "EPOCH_ASTROMETRY",
             linking_parameter = "SOURCE_ID",
             format = "votable",
-            output_file = archive,
         )
+        previous_directory = getcwd()
+        try:
+
+            chdir(download_directory)
+            if "dump_to_file" in signature(Gaia.load_data).parameters:
+
+                Gaia.load_data(**request, dump_to_file = True)
+            else:
+
+                Gaia.load_data(**request,
+                               output_file = download_directory / "epoch_astrometry.zip",
+                               overwrite_output_file = True)
+        finally:
+
+            chdir(previous_directory)
+        for archive in download_directory.rglob("*.zip"):
+
+            with ZipFile(archive) as contents:
+
+                contents.extractall(archive.parent)
         products = list(download_directory.rglob("*.xml"))
         if len(products) != 1:
 
             names = ", ".join(path.name for path in products) or "none"
             raise RuntimeError(
-                f"Expected one Gaia epoch-astrometry XML product for source {source_id}; found {names}.")
+                f"Expected one Gaia epoch-astrometry XML product for source {source_id}; found {names}. "
+                "The Gaia archive may not have returned the epoch product yet.")
         move(products[0], destination)
     print(f"Cached Gaia epoch astrometry at {destination}.")
     return destination
@@ -1315,7 +1354,7 @@ def log_prior(theta, config, ninst, fit_gaia_al = True, fit_absolute_astrometry 
         if not low <= p["absolute_photocenter_scale"] <= high:
 
             return -np.inf
-    if np.any((p["rv_jitter"] < 0.01) | (p["rv_jitter"] > 1e5)):
+    if np.any((p["rv_jitter"] < 0.01) | (p["rv_jitter"] > 1000.0)):
 
         return -np.inf
     lp -= np.sum(np.log(p["rv_jitter"]))
@@ -1371,7 +1410,9 @@ def log_probability(theta, config, astrometry, rv, relative_astrometry = None,
                     (p["ddec_ref"] + p["pmdec"] * dt + ddec_orb) * np.cos(astrometry["scan_rad"]) +
                     p["parallax"] * astrometry["parallax_factor_al"])
         residual = astrometry["al_mas"] - model_al
-        variance = astrometry["al_err_mas"]**2 + p["gaia_astrometric_jitter"]**2
+        formal_error = (gaia_epoch_uncertainty_scale(config["gaia"])
+                        * astrometry["al_err_mas"])
+        variance = formal_error**2 + p["gaia_astrometric_jitter"]**2
         ll_ast = -0.5 * np.sum(residual**2 / variance + np.log(2.0 * np.pi * variance))
 
     absolute_config = config["absolute_astrometry"] if fit_absolute_astrometry else None

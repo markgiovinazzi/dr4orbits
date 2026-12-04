@@ -5,9 +5,11 @@ from pathlib import Path
 from astropy.coordinates import get_body_barycentric
 from astropy.io import fits
 from astropy.time import Time
+from astropy.timeseries import LombScargle
 from orbit_model import (DAYS_PER_YEAR, absolute_astrometry_model, astrometric_orbit,
                          astrometric_orbit_uses_free_scale, config_value_or_none,
                          companion_start, core_parameter_count,
+                         gaia_epoch_uncertainty_scale,
                          load_absolute_astrometry, load_epoch_astrometry,
                          load_relative_astrometry, load_rv_file, read_ini,
                          relative_astrometry_model, rv_loglike, system_primary_orbit,
@@ -27,6 +29,8 @@ plt.rcParams.update({
     "ytick.labelsize": 14,
     "legend.fontsize": 14,
 })
+
+MJUP_PER_MSUN = 1047.348644
 
 
 def standardize_node_convention(samples, header, n_companions = 1):
@@ -154,6 +158,37 @@ def parameter_metadata(ninst, fit_gaia_al, fit_absolute_astrometry,
     return entries
 
 
+def display_metadata(samples, metadata):
+    """Choose companion-mass display units from the retained posterior."""
+
+    metadata = list(metadata)
+    for index, (name, label, unit, scale) in enumerate(metadata):
+
+        if not name.startswith("m2_"):
+
+            continue
+        if np.median(samples[:, index]) * MJUP_PER_MSUN >= 100.0:
+
+            continue
+        metadata[index] = (name,
+                           label.replace(r"[$M_\odot$]", r"[$M_\mathrm{Jup}$]"),
+                           "Mjup",
+                           MJUP_PER_MSUN)
+    return metadata
+
+
+def add_corner_histogram_titles(figure, values, labels):
+    """Label each diagonal histogram with its central 68 percent interval."""
+
+    ndim = values.shape[1]
+    for index, (label, column) in enumerate(zip(labels, values.T)):
+
+        q16, q50, q84 = quantile(column, [0.16, 0.5, 0.84])
+        title = (rf"{label} = ${q50:.3g}^{{+{q84 - q50:.2g}}}"
+                 rf"_{{-{q50 - q16:.2g}}}$")
+        figure.axes[index * ndim + index].set_title(title, fontsize = 9, pad = 8)
+
+
 def make_corner_plot(samples, indices, metadata, path):
     """Write one corner plot for a parameter group."""
 
@@ -168,6 +203,52 @@ def make_corner_plot(samples, indices, metadata, path):
                            levels = (0.68, 0.95),
                            hist_kwargs = {"density": True},
                            label_kwargs = {"fontsize": 14})
+    add_corner_histogram_titles(figure, values, labels)
+    figure.savefig(path, dpi = 180, bbox_inches = "tight")
+    plt.close(figure)
+    print(f"Wrote {path}")
+
+
+def make_key_parameter_corner(samples, metadata, chain_path, n_companions):
+    """Write a compact corner plot with the main mass and orbit parameters."""
+
+    values = [samples[:, 0] * metadata[0][3]]
+    labels = [metadata[0][1]]
+    for companion_index in range(n_companions):
+
+        start = companion_start(companion_index)
+        mass_index = start
+        period_index = start + 1
+        incl_index = start + 2
+        h_index = start + 3
+        k_index = start + 4
+        suffix = "" if n_companions == 1 else f"_{{{companion_index + 1}}}"
+        values += [
+            samples[:, mass_index] * metadata[mass_index][3],
+            samples[:, period_index],
+            samples[:, h_index]**2 + samples[:, k_index]**2,
+            np.rad2deg(samples[:, incl_index]),
+            np.rad2deg(np.mod(np.arctan2(samples[:, h_index], samples[:, k_index]),
+                               2.0 * np.pi))
+        ]
+        labels += [
+            metadata[mass_index][1],
+            metadata[period_index][1],
+            rf"$e{suffix}$",
+            metadata[incl_index][1],
+            rf"$\omega{suffix}$ [deg]"
+        ]
+    figure = corner.corner(np.column_stack(values),
+                           labels = labels,
+                           quantiles = [0.16, 0.5, 0.84],
+                           show_titles = False,
+                           plot_datapoints = False,
+                           fill_contours = True,
+                           levels = (0.68, 0.95),
+                           hist_kwargs = {"density": True},
+                           label_kwargs = {"fontsize": 14})
+    add_corner_histogram_titles(figure, np.column_stack(values), labels)
+    path = Path(chain_path).with_name(Path(chain_path).stem + "_corner_key_params.png")
     figure.savefig(path, dpi = 180, bbox_inches = "tight")
     plt.close(figure)
     print(f"Wrote {path}")
@@ -195,8 +276,10 @@ def make_posterior_outputs(samples, ninst, burnin, chain_path, fit_gaia_al,
                            fit_absolute_astrometry, fit_gaia_free_scale = False,
                            fit_absolute_free_scale = False, n_companions = 1):
     """Write grouped corner plots and the companion posterior-summary table."""
-    metadata = parameter_metadata(ninst, fit_gaia_al, fit_absolute_astrometry,
-                                  fit_gaia_free_scale, fit_absolute_free_scale, n_companions)
+    metadata = display_metadata(
+        samples,
+        parameter_metadata(ninst, fit_gaia_al, fit_absolute_astrometry,
+                           fit_gaia_free_scale, fit_absolute_free_scale, n_companions))
     stem = Path(chain_path).with_suffix("")
     fit_sky_astrometry = fit_gaia_al or fit_absolute_astrometry
     orbital_count = core_parameter_count(n_companions) - int(fit_sky_astrometry)
@@ -214,6 +297,7 @@ def make_posterior_outputs(samples, ninst, burnin, chain_path, fit_gaia_al,
 
         make_corner_plot(samples, nuisance_indices, metadata,
                          stem.with_name(stem.name + "_corner_nuisance.png"))
+    make_key_parameter_corner(samples, metadata, chain_path, n_companions)
     write_posterior_summary(samples, metadata, burnin, chain_path)
 
 
@@ -538,34 +622,169 @@ def make_absolute_astrometry_plot(config, absolute_astrometry, best, ninst, chai
     print(f"Wrote {path}")
 
 
-def make_rv_only_plot(rv, model_rv, zero_points, chain_path):
-    """Plot RV data and residuals for a fit without Gaia AL measurements."""
+def make_rv_orbit_plot(config, rv, samples, logp, chain_path, fit_gaia_al,
+                       fit_absolute_astrometry, n_companions, n_draws = 40):
+    """Plot the RV time series, trial orbits, and residuals."""
 
-    residual = rv["rv_mps"] - model_rv - zero_points[rv["inst"]]
-    fig, axes = plt.subplots(2, 1, figsize = (10, 7), sharex = True, constrained_layout = True)
+    if not rv["ninst"]:
+
+        return
+    fit_gaia_free_scale, fit_absolute_free_scale = free_scale_flags(
+        config, fit_gaia_al, fit_absolute_astrometry)
+    best = samples[np.nanargmax(logp)]
+    tref = config["system"].getfloat("reference_epoch_jd")
+
+    def model_for(theta, time_jd):
+
+        parameters = unpack_theta(theta,
+                                  rv["ninst"],
+                                  fit_gaia_al,
+                                  fit_absolute_astrometry,
+                                  fit_gaia_free_scale,
+                                  fit_absolute_free_scale,
+                                  n_companions)
+        t_peri = np.array([
+            tref + companion["t_peri_offset_years"] * DAYS_PER_YEAR
+            for companion in parameters["companions"]
+        ])
+        _, _, model = system_primary_orbit(time_jd, parameters, t_peri)
+        return parameters, model
+
+    best_parameters, best_model = model_for(best, rv["time_jd"])
+    _, zero_points = rv_loglike(rv, best_model, best_parameters["rv_jitter"])
+    decimal_year = Time(rv["time_jd"], format = "jd", scale = "tcb").decimalyear
+    start_year = float(np.min(decimal_year))
+    end_year = 2027.5
+    dense_year = np.linspace(start_year, end_year, 2000)
+    dense_time = Time(dense_year, format = "decimalyear", scale = "tcb").jd
+    _, best_dense_model = model_for(best, dense_time)
+    corrected_rv = rv["rv_mps"] - zero_points[rv["inst"]]
+    residual = corrected_rv - best_model
+
+    fig, axes = plt.subplots(2, 1, figsize = (10, 7), sharex = True,
+                             gridspec_kw = {"height_ratios": (2, 1)},
+                             constrained_layout = True)
+    rng = np.random.default_rng(17)
+    chosen = rng.choice(len(samples), size = min(n_draws, len(samples)), replace = False)
+    for index in chosen:
+
+        _, trial_model = model_for(samples[index], dense_time)
+        axes[0].plot(dense_year, trial_model, color = "C0", alpha = 0.13, lw = 0.8)
+    axes[0].plot(dense_year,
+                 best_dense_model,
+                 color = "k",
+                 lw = 2.5,
+                 label = "best-fit model")
+
     for inst in range(rv["ninst"]):
 
         take = rv["inst"] == inst
-        axes[0].errorbar(rv["time_jd"][take],
-                         rv["rv_mps"][take] - zero_points[inst],
-                         yerr = rv["rv_err_mps"][take],
+        error = np.hypot(rv["rv_err_mps"][take], best_parameters["rv_jitter"][inst])
+        axes[0].errorbar(decimal_year[take],
+                         corrected_rv[take],
+                         yerr = error,
                          fmt = "o",
+                         color = f"C{inst}",
+                         ms = 4,
                          label = f"instrument {inst}")
-        axes[0].plot(rv["time_jd"][take], model_rv[take], ".", color = f"C{inst}")
-        axes[1].errorbar(rv["time_jd"][take],
+        axes[1].errorbar(decimal_year[take],
                          residual[take],
-                         yerr = rv["rv_err_mps"][take],
-                         fmt = "o")
+                         yerr = error,
+                         fmt = "o",
+                         color = f"C{inst}",
+                         ms = 4)
+    top_values = np.concatenate((best_dense_model, corrected_rv))
+    top_span = np.ptp(top_values)
+    top_padding = max(0.05 * top_span, 1.0)
+    axes[0].set_ylim(np.min(top_values) - top_padding, np.max(top_values) + top_padding)
     axes[0].set_ylabel("RV, zero point removed [m/s]")
-    axes[0].legend()
-    axes[1].axhline(0, color = "0.2", lw = 1)
-    axes[1].set(xlabel = "BJD(TCB)", ylabel = "RV residual [m/s]")
+    axes[0].legend(loc = "best")
+    axes[1].axhline(0.0, color = "0.15", lw = 1.2)
+    axes[1].set(xlabel = "decimal year", ylabel = "RV residual [m/s]")
     for axis in axes:
 
+        axis.set_xlim(start_year, end_year)
         axis.grid(alpha = 0.3)
-    path = Path(chain_path).with_suffix(".png")
+    path = Path(chain_path).with_name(Path(chain_path).stem + "_rv_orbit.png")
     fig.savefig(path, dpi = 180)
     plt.close(fig)
+    print(f"Wrote {path}")
+
+
+def make_residual_periodogram(config, astrometry, rv, best, chain_path, fit_gaia_al,
+                              fit_absolute_astrometry, n_companions):
+    """Plot Lomb-Scargle periodograms of fitted Gaia AL and RV residuals."""
+
+    if astrometry is None and not rv["ninst"]:
+
+        return
+    fit_gaia_free_scale, fit_absolute_free_scale = free_scale_flags(
+        config, fit_gaia_al, fit_absolute_astrometry)
+    parameters = unpack_theta(best, rv["ninst"], fit_gaia_al, fit_absolute_astrometry,
+                              fit_gaia_free_scale, fit_absolute_free_scale, n_companions)
+    tref = config["system"].getfloat("reference_epoch_jd")
+    t_peri = np.array([
+        tref + companion["t_peri_offset_years"] * DAYS_PER_YEAR
+        for companion in parameters["companions"]
+    ])
+    periodogram_inputs = []
+    if astrometry is not None:
+
+        dra, ddec = astrometric_orbit(
+            astrometry["time_jd"], parameters, t_peri, config["gaia"],
+            scale_parameter = "gaia_photocenter_scale")
+        dt = (astrometry["time_jd"] - tref) / DAYS_PER_YEAR
+        model_al = (
+            (parameters["dra_ref"] + parameters["pmra"] * dt + dra)
+            * np.sin(astrometry["scan_rad"])
+            + (parameters["ddec_ref"] + parameters["pmdec"] * dt + ddec)
+            * np.cos(astrometry["scan_rad"])
+            + parameters["parallax"] * astrometry["parallax_factor_al"]
+        )
+        formal_error = (gaia_epoch_uncertainty_scale(config["gaia"])
+                        * astrometry["al_err_mas"])
+        periodogram_inputs.append((
+            "Gaia AL residuals",
+            astrometry["time_jd"],
+            astrometry["al_mas"] - model_al,
+            np.hypot(formal_error, parameters["gaia_astrometric_jitter"]),
+        ))
+    if rv["ninst"]:
+
+        _, _, model_rv = system_primary_orbit(rv["time_jd"], parameters, t_peri)
+        _, zero_points = rv_loglike(rv, model_rv, parameters["rv_jitter"])
+        periodogram_inputs.append((
+            "RV residuals",
+            rv["time_jd"],
+            rv["rv_mps"] - zero_points[rv["inst"]] - model_rv,
+            np.hypot(rv["rv_err_mps"], parameters["rv_jitter"][rv["inst"]]),
+        ))
+
+    minimum_period_days = 30.0
+    maximum_period_days = 66.0 * DAYS_PER_YEAR / 12.0
+    minimum_frequency = 1.0 / maximum_period_days
+    maximum_frequency = 1.0 / minimum_period_days
+    figure, axes = plt.subplots(len(periodogram_inputs), 1, figsize = (9, 3.5 * len(periodogram_inputs)),
+                                sharex = True, constrained_layout = True)
+    axes = np.atleast_1d(axes)
+    for axis, (title, time_jd, residual, error) in zip(axes, periodogram_inputs):
+
+        frequency, power = LombScargle(time_jd, residual, error).autopower(
+            minimum_frequency = minimum_frequency,
+            maximum_frequency = maximum_frequency,
+            samples_per_peak = 10,
+        )
+        period_days = 1.0 / frequency
+        axis.plot(period_days[::-1], power[::-1], color = "C0", lw = 1.2)
+        axis.set_xscale("log")
+        axis.set_xlim(minimum_period_days, maximum_period_days)
+        axis.set_ylabel("LS power")
+        axis.set_title(title, loc = "left")
+        axis.grid(alpha = 0.3)
+    axes[-1].set_xlabel("period [days]")
+    path = Path(chain_path).with_name(Path(chain_path).stem + "_residual_periodogram.png")
+    figure.savefig(path, dpi = 180)
+    plt.close(figure)
     print(f"Wrote {path}")
 
 
@@ -578,7 +797,7 @@ def main():
     parser.add_argument("--orbit-draws",
                         type = int,
                         default = 40,
-                        help = "Number of post-burn-in trial orbits in the sky-plane plot")
+                        help = "Number of post-burn-in trial orbits in each orbit plot")
     args = parser.parse_args()
     config = read_ini(args.config)
     astrometry = load_epoch_astrometry(config)
@@ -622,7 +841,9 @@ def main():
 
         _, _, rv_model = system_primary_orbit(rv["time_jd"], p, t_peri)
         _, zps = rv_loglike(rv, rv_model, p["rv_jitter"])
-    if fit_gaia_al:
+    make_residual_periodogram(config, astrometry, rv, best, args.chain, fit_gaia_al,
+                              fit_absolute_astrometry, n_companions)
+    if fit_gaia_al and rv["ninst"]:
 
         dra, ddec = astrometric_orbit(astrometry["time_jd"], p, t_peri, config["gaia"],
                                       scale_parameter = "gaia_photocenter_scale")
@@ -643,7 +864,9 @@ def main():
         axes[0, 0].set(ylabel = "AL coordinate [mas]")
         axes[0, 0].legend()
         axes[0, 0].grid(alpha = 0.3)
-        al_error = np.hypot(astrometry["al_err_mas"], p["gaia_astrometric_jitter"])
+        formal_error = (gaia_epoch_uncertainty_scale(config["gaia"])
+                        * astrometry["al_err_mas"])
+        al_error = np.hypot(formal_error, p["gaia_astrometric_jitter"])
         axes[1, 0].errorbar(t_al, al_resid, yerr = al_error, fmt = ".", color = "0.25")
         axes[1, 0].axhline(0, color = "C3", lw = 1)
         axes[1, 0].set(xlabel = "Julian year", ylabel = "AL residual [mas]")
@@ -673,8 +896,17 @@ def main():
         fig.savefig(outpath, dpi = 180)
         plt.close(fig)
         print(f"Wrote {outpath}")
-    elif rv["ninst"]:
-        make_rv_only_plot(rv, rv_model, zps, args.chain)
+    if rv["ninst"]:
+
+        make_rv_orbit_plot(config,
+                           rv,
+                           samples,
+                           logp,
+                           args.chain,
+                           fit_gaia_al,
+                           fit_absolute_astrometry,
+                           n_companions,
+                           n_draws = args.orbit_draws)
     make_trace_plots(trace, full_logp, trace_names, burnin, args.chain, storage_thin)
     if fit_gaia_al:
 
